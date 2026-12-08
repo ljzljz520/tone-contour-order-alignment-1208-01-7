@@ -27,3 +27,6 @@ __pycache__/
 # Local microphone capture state
 /data/audio/recorded/
 /artifacts/recorded.json
+
+# Subtitle handoff working state (runtime; reset via the UI / API)
+/artifacts/subtitle-state.json

@@ -8,7 +8,7 @@ import { createCanvas } from '/tmp/uitest/node_modules/@napi-rs/canvas/index.js'
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const BASE = 'http://127.0.0.1:8080';
+const BASE = process.env.UI_BASE || 'http://127.0.0.1:8080';
 const html = fs.readFileSync('/workspace/web/index.html', 'utf8');
 const appJs = fs.readFileSync('/workspace/web/app.js', 'utf8');
 

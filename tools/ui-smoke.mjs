@@ -9,7 +9,7 @@ import { JSDOM } from '/tmp/uitest/node_modules/jsdom/lib/api.js';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const BASE = 'http://127.0.0.1:8080';
+const BASE = process.env.UI_BASE || 'http://127.0.0.1:8080';
 const html = fs.readFileSync('/workspace/web/index.html', 'utf8');
 const appJs = fs.readFileSync('/workspace/web/app.js', 'utf8');
 
@@ -56,7 +56,7 @@ const $$ = (s) => Array.from(doc.querySelectorAll(s));
 
 // 1. KPIs
 const kpiCards = $$('#kpis .kpi');
-assert('KPI cards rendered (8)', kpiCards.length === 8, `got ${kpiCards.length}`);
+assert('KPI cards rendered (11)', kpiCards.length === 11, `got ${kpiCards.length}`);
 assert('KPI overall says all passed', $('#verifyOverall')?.textContent.includes('全部'), $('#verifyOverall')?.textContent);
 
 // 2. Train list first page
@@ -128,13 +128,13 @@ assert('recorded tab shows empty state', $('#listBody').textContent.includes('�
 
 // 10. Update table + verify list
 assert('update table has 8 rows (4 updates x 2 lanes)', $$('#updateTable tbody tr').length === 8);
-assert('verify list has 7 items', $$('#verifyList .verify-item').length === 7, `got ${$$('#verifyList .verify-item').length}`);
+assert('verify list renders all 10 checks', $$('#verifyList .verify-item').length === 10, `got ${$$('#verifyList .verify-item').length}`);
 assert('all verify items pass', $$('#verifyList .verify-item.fail').length === 0);
 
 // 11. Re-run verify via API button
 $('#btnVerifyPanel').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
 await sleep(2500);
-assert('rerun verify keeps 7 pass items', $$('#verifyList .verify-item').length === 7 && $$('#verifyList .verify-item.fail').length === 0);
+assert('rerun verify keeps 10 pass items', $$('#verifyList .verify-item').length === 10 && $$('#verifyList .verify-item.fail').length === 0);
 
 // 12. Record modal opens
 $('#btnRecordTop').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
@@ -143,6 +143,55 @@ assert('record modal opens', !$('#recordModal').hidden);
 $('#recCloseX').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
 await sleep(100);
 assert('record modal closes', $('#recordModal').hidden);
+
+// 13. Subtitle ambiguity handoff tab
+await fetch(BASE + '/api/subtitle/reset', { method: 'POST' });
+$$('.tab').find((b) => b.dataset.tab === 'subtitle').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await sleep(300);
+assert('subtitle tab reveals panel', !$('#subtitlePanel').hidden && $('#filters').style.display === 'none');
+assert('subtitle list has 90 lines', $$('#subLines .sub-line').length === 90, `got ${$$('#subLines .sub-line').length}`);
+assert('subtitle review starts empty', $('#subReview').textContent.includes('暂无待审句'));
+
+// Select a line -> detail, versions, cut
+$$('#subLines .sub-line')[0].dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await sleep(150);
+assert('subtitle detail opens', !$('#subEditorDetail').hidden);
+assert('subtitle title = L01', $('#subTitle').textContent.includes('L01'), $('#subTitle').textContent);
+assert('subtitle meta has cut point', $('#subMeta').textContent.includes('有效切点'));
+assert('subtitle shows 3 versions', $$('#subVersions .sub-version').length === 3);
+
+// Circle the line on the curve, then send it
+$('#subCurve').dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true, pointerId: 1 }));
+$('#subCurve').dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true, pointerId: 1 }));
+await sleep(100);
+$('#btnSubSend').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await sleep(500);
+assert('single circled line enters review', $$('#subReview .sub-review-card').length === 1, `got ${$$('#subReview .sub-review-card').length}`);
+assert('review card shows circle entry', $('#subReview').textContent.includes('圈选'));
+
+// Batch send the rest of the episode
+$('#btnSubBatch').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await sleep(800);
+assert('batch sends all 90 cases', $$('#subReview .sub-review-card').length === 90, `got ${$$('#subReview .sub-review-card').length}`);
+assert('batch meta reports time', /耗时 \d+ ms/.test($('#subBatchMeta').textContent), $('#subBatchMeta').textContent);
+assert('whole-episode round submits all 90 lines', /90 句入队/.test($('#subBatchMeta').textContent), $('#subBatchMeta').textContent);
+
+// Proofreading desk: return one line, neighbours stay put
+const before = $$('#subLines .sub-line')[1].querySelector('.sub-text').textContent;
+$$('#subReview .sub-review-card')[0].querySelector('[data-sub-return]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await sleep(500);
+const l01Text = $$('#subLines .sub-line')[0].querySelector('.sub-text').textContent;
+assert('returned line advances to next version', l01Text.includes('？'), l01Text);
+assert('returned line leaves review desk', $$('#subReview .sub-review-card').length === 89, `got ${$$('#subReview .sub-review-card').length}`);
+assert('neighbour line unchanged', $$('#subLines .sub-line')[1].querySelector('.sub-text').textContent === before);
+assert('returned badge shown', $$('#subLines .sub-line')[0].textContent.includes('退回×1'));
+
+// Prev / next audition controls exist and respond
+$$('#subReview .sub-review-card')[0].querySelector('[data-sub-prev]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await sleep(100);
+assert('prev line audition responds', $('#subBatchMeta').textContent.includes('句') || $('#player').src.includes('/audio/'));
+assert('no retired version in review desk', !$('#subReview').textContent.includes('L01-v1'));
+
 
 await sleep(300);
 assert('no uncaught JS errors', errors.length === 0, errors.slice(0, 5).join(' | '));

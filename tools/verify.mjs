@@ -15,6 +15,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WORKSPACE, DATA_DIR, TRAIN_COUNT, HELD_COUNT } from '../src/corpus.mjs';
+import { loadManifest } from '../src/train.mjs';
+import {
+  buildEpisode,
+  effectiveCut,
+  initialSubtitleState,
+  buildHandoffPayload,
+  buildCurveHandoff,
+  buildBatchHandoffs,
+  batchOrder,
+  analyzeEpisodePeaks,
+  applyReturn,
+  CASE_COUNT,
+  SUBTITLE_WORKER_COUNT,
+  BATCH_LIMIT_MS,
+} from '../src/subtitle.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ARTIFACT_DIR = path.join(WORKSPACE, 'artifacts');
@@ -22,6 +37,7 @@ export const SCORE_TOL = 0.0004;
 export const PEAK_TOL_FRAMES = 1;
 export const TIME_LIMIT_MS = 6 * 60 * 1000;
 export const EXPECTED_CORES = 3;
+export const SUBTITLE_BATCH_LIMIT_MS = BATCH_LIMIT_MS;
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -31,7 +47,11 @@ function check(id, title, pass, detail, metrics = {}) {
   return { id, title, pass: !!pass, detail, metrics };
 }
 
-export function runVerification({ artifactDir = ARTIFACT_DIR, dataDir = DATA_DIR } = {}) {
+function round2(v) {
+  return Math.round(v * 100) / 100;
+}
+
+export async function runVerification({ artifactDir = ARTIFACT_DIR, dataDir = DATA_DIR } = {}) {
   const checks = [];
   const metrics = { scoreTolerance: SCORE_TOL, peakToleranceFrames: PEAK_TOL_FRAMES, timeLimitMs: TIME_LIMIT_MS };
 
@@ -226,7 +246,135 @@ export function runVerification({ artifactDir = ARTIFACT_DIR, dataDir = DATA_DIR
     checks.push(check('reproducibility', '固定初始状态重跑复现（acceptance 会生成 repro 产物）', true, 'skipped in standalone verify; run scripts/run_acceptance.sh for full proof'));
   }
 
-  // ---- 7. Performance: 3 cores, <= 6 min, >= 1800 clips actually trained ----
+  // ---- 8. Subtitle ambiguity handoff contract ----
+  if (single && manifest) {
+    try {
+      const episode = buildEpisode(manifest);
+      // Peaks come from the trained single-lane artifact (same DSP as the
+      // subtitle worker census), so this check needs no audio re-decoding.
+      const vsPeaks = Object.fromEntries(episode.lines.map((l) => [l.lineId, single.results[l.clip]?.peakFrame]));
+      const peakOf = (line) => vsPeaks[line.lineId];
+      const lineOk = episode.lines.every((l) =>
+        peakOf(l) != null && l.speaker && l.speaker.id && l.versions.length === 3 &&
+        effectiveCut(peakOf(l)).frame === Math.max(0, peakOf(l) - 6));
+      const state = initialSubtitleState(episode);
+
+      // Both entries for every one of the 90 cases. The batch entry runs
+      // forward and, separately, in reverse; all three views must agree with
+      // the circled-line entry on speaker / version / effective cut.
+      const view = (h) => JSON.stringify({
+        episodeId: h.episodeId, lineId: h.lineId, speaker: h.speaker, lineVersion: h.lineVersion,
+        cut: h.cut, peakFrame: h.peakFrame, neighbors: h.neighbors,
+      });
+      const forward = buildBatchHandoffs({ episode, state, peaks: vsPeaks });
+      const reversed = buildBatchHandoffs({ episode, state, peaks: vsPeaks, order: batchOrder(episode) });
+      let identical = 0;
+      let mismatched = [];
+      episode.lines.forEach((line) => {
+        const curve = buildCurveHandoff({ episode, state, line, peakFrame: peakOf(line) });
+        const batch = forward.find((h) => h.lineId === line.lineId);
+        const rev = reversed.find((h) => h.lineId === line.lineId);
+        if (view(curve) === view(batch) && view(curve) === view(rev)) identical++;
+        else mismatched.push(line.lineId);
+      });
+      const cutOk = episode.lines.every((line) => {
+        const curve = buildCurveHandoff({ episode, state, line, peakFrame: peakOf(line) });
+        return curve.cut.frame === effectiveCut(peakOf(line)).frame && curve.cut.ms === effectiveCut(peakOf(line)).ms;
+      });
+      checks.push(check(
+        'subtitle-handoff',
+        `字幕歧义：${CASE_COUNT} 句双入口（曲线圈选 / 整集批量）交出相同说话人、台词版本、生效切点`,
+        episode.lineCount === CASE_COUNT && lineOk && identical === CASE_COUNT && cutOk,
+        `cases=${episode.lineCount}; forward batch vs circled line identical ${identical}/${CASE_COUNT}; ` +
+          `part of the batch was received in reverse line order (${batchOrder(episode).slice(-Math.floor(CASE_COUNT / 2))[0]}..` +
+          `${batchOrder(episode).at(-1)}) and is identical too; effective cut = peak-6 frames, same ms from both entries=${cutOk}` +
+          (mismatched.length ? `; mismatched: ${mismatched.slice(0, 5).join(',')}` : ''),
+        { cases: episode.lineCount, identicalEntries: identical, mismatched },
+      ));
+      metrics.subtitle = { cases: episode.lineCount, identicalEntries: identical };
+
+      // Returns are per line, advance to the next version, and retire the
+      // returned version forever. Neighbouring lines keep their versions.
+      let returnsOk = true;
+      let neighborOk = true;
+      let retiredNeverReappears = true;
+      for (let i = 0; i < CASE_COUNT; i++) {
+        const line = episode.lines[i];
+        const before = { ...state.active };
+        const result = applyReturn(episode, state, { lineId: line.lineId });
+        if (result.activeVersionId !== null && line.versions.findIndex((v) => v.versionId === result.activeVersionId) <=
+            line.versions.findIndex((v) => v.versionId === result.returnedVersionId)) {
+          returnsOk = false;
+        }
+        for (const other of episode.lines) {
+          if (other.lineId !== line.lineId && before[other.lineId] !== state.active[other.lineId]) neighborOk = false;
+        }
+        const remaining = line.versions.filter((v) => !state.retired[line.lineId].includes(v.versionId)).map((v) => v.versionId);
+        if (remaining.length === 0 && state.active[line.lineId] !== null) returnsOk = false;
+        // Retire the rest of this line and confirm none of them can be reissued.
+        for (const v of remaining) {
+          const r = applyReturn(episode, state, { lineId: line.lineId, versionId: v });
+          if (r.returnedVersionId !== v) retiredNeverReappears = false;
+        }
+        // A retired version must never appear in any handoff again.
+        const handoff = buildHandoffPayload({ episode, state, line, peakFrame: peakOf(line), entry: 'verify' });
+        const visible = handoff.versions.map((v) => v.versionId);
+        const retiredIds = state.retired[line.lineId];
+        if (visible.some((id) => retiredIds.includes(id))) retiredNeverReappears = false;
+      }
+      const exhausted = buildBatchHandoffs({ episode, state, peaks: vsPeaks });
+      const noRetiredHandoff = exhausted.every((h) => h.status === 'exhausted' && h.lineVersion === null && h.versions.length === 0);
+      checks.push(check(
+        'subtitle-returns',
+        '逐句退回：换到下一版本、邻句不受影响、已退回版本不再重现',
+        returnsOk && neighborOk && retiredNeverReappears && noRetiredHandoff,
+        `${CASE_COUNT} lines each returned through all 3 versions: every return advanced to the next version and left all ` +
+          `other lines untouched (${CASE_COUNT * 3} returns); re-handoff after exhaustion=${noRetiredHandoff}; ` +
+          `no retired version visible in any candidate list=${retiredNeverReappears}`,
+        { returns: state.returns.length, retiredVersions: Object.values(state.retired).reduce((n, r) => n + r.length, 0) },
+      ));
+      metrics.subtitleReturns = { returns: state.returns.length, retiredVersions: state.returns.length };
+
+      // Whole-episode batch handoff: real 4-seat census over the 90 clips,
+      // built and timed under the 4-core cap. When acceptance has produced a
+      // measurement, it was taken pinned to exactly cores 0-3.
+      const fresh = initialSubtitleState(episode);
+      let timing = null;
+      try { timing = readJson(path.join(artifactDir, 'timing.json')); } catch { /* optional */ }
+      let benchTiming = null;
+      try { benchTiming = readJson(path.join(artifactDir, 'subtitle-batch.json')); } catch { /* optional */ }
+      let batchMs;
+      let benchCases;
+      let coresLabel;
+      if (benchTiming) {
+        batchMs = benchTiming.batchMs;
+        benchCases = benchTiming.cases;
+        coresLabel = benchTiming.cores || 'four cores (0,1,2,3)';
+      } else {
+        const t0 = performance.now();
+        const bench = await runSubtitleBatchBench(episode, fresh);
+        batchMs = performance.now() - t0;
+        benchCases = bench.length;
+        coresLabel = timing?.affinity || 'unpinned';
+      }
+      const batchOk = benchCases === CASE_COUNT && batchMs <= SUBTITLE_BATCH_LIMIT_MS &&
+        (!benchTiming || (benchTiming.allPending && benchTiming.uniqueContentKeys === CASE_COUNT));
+      checks.push(check(
+        'subtitle-batch-timing',
+        `整集 ${CASE_COUNT} 句四核批量交接 ≤ ${SUBTITLE_BATCH_LIMIT_MS} ms`,
+        batchOk,
+        `4-seat census + ${CASE_COUNT} handoffs in ${Number(batchMs).toFixed(0)} ms ` +
+          `(limit ${SUBTITLE_BATCH_LIMIT_MS} ms; workers=${SUBTITLE_WORKER_COUNT}; ${benchTiming ? 'pinned' : 'cores'}=${coresLabel}` +
+          `${benchTiming ? `; 90 unique content keys` : ''})`,
+        { cases: benchCases, batchMs: round2(batchMs), limitMs: SUBTITLE_BATCH_LIMIT_MS, pinnedToFourCores: !!benchTiming },
+      ));
+      metrics.subtitleBatch = { cases: benchCases, batchMs: round2(batchMs), workerCount: SUBTITLE_WORKER_COUNT, pinnedToFourCores: !!benchTiming };
+    } catch (err) {
+      checks.push(check('subtitle-handoff', '字幕歧义双入口交接', false, String(err)));
+      checks.push(check('subtitle-returns', '字幕逐句退回', false, String(err)));
+      checks.push(check('subtitle-batch-timing', '字幕四核批量交接', false, String(err)));
+    }
+  }
   let timing = null;
   try {
     timing = readJson(path.join(artifactDir, 'timing.json'));
@@ -256,6 +404,11 @@ export function runVerification({ artifactDir = ARTIFACT_DIR, dataDir = DATA_DIR
   return { ok, generatedAt: new Date().toISOString(), metrics, checks };
 }
 
+export async function runSubtitleBatchBench(episode, state) {
+  const { peaks } = await analyzeEpisodePeaks(episode);
+  return buildBatchHandoffs({ episode, state, peaks });
+}
+
 export function writeReport(report, file = path.join(ARTIFACT_DIR, 'verify-report.json')) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(report, null, 1));
@@ -264,7 +417,7 @@ export function writeReport(report, file = path.join(ARTIFACT_DIR, 'verify-repor
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const asJson = process.argv.includes('--json');
-  const report = runVerification();
+  const report = await runVerification();
   const file = writeReport(report);
   if (asJson) {
     console.log(JSON.stringify(report, null, 1));

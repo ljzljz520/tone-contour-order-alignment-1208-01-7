@@ -1,0 +1,12 @@
+{
+ "episodeId": "EP01",
+ "cases": 90,
+ "expectedCases": 90,
+ "workerCount": 4,
+ "batchMs": 126.25,
+ "limitMs": 3000,
+ "allPending": true,
+ "uniqueContentKeys": 90,
+ "cores": "pid 3246's current affinity list: 0-3",
+ "generatedAt": "2026-12-08T22:27:06.535Z"
+}

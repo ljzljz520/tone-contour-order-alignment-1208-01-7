@@ -30,6 +30,7 @@
         <button class="tab active" data-tab="train">训练批 <span class="tab-n">1800</span></button>
         <button class="tab" data-tab="held">留出句 <span class="tab-n">36</span></button>
         <button class="tab" data-tab="reconcile">打散对回</button>
+        <button class="tab" data-tab="subtitle">字幕歧义 <span class="tab-n" id="subCount">0</span></button>
         <button class="tab" data-tab="recorded">本次录入 <span class="tab-n" id="recCount">0</span></button>
       </nav>
       <div class="filters" id="filters">
@@ -118,6 +119,57 @@
     <div class="verify-list" id="verifyList"></div>
   </section>
 
+  <section class="panel subtitle-panel" id="subtitlePanel" hidden>
+    <div class="panel-head">
+      <h2>字幕歧义转交 · 编辑席 ↔ 校对席</h2>
+      <div class="head-actions">
+        <span class="head-meta" id="subBatchMeta">—</span>
+        <button class="btn" id="btnSubBatch">整集批量送审</button>
+        <button class="btn" id="btnSubReset">重置本轮</button>
+      </div>
+    </div>
+    <div class="sub-grid">
+      <div class="sub-editor">
+        <div class="sub-col-head">编辑席 · 圈选一句</div>
+        <div class="sub-lines" id="subLines"></div>
+      </div>
+      <div class="sub-detail">
+        <div class="sub-col-head">圈选详情 · 曲线与切点</div>
+        <div id="subEmpty" class="empty-state" style="padding:40px 16px">
+          <div class="empty-icon">✎</div>
+          <p>在左侧点选一句，或在曲线图上圈出该句</p>
+          <p class="muted">圈选后点「送审本句」，只转交这一句</p>
+        </div>
+        <div id="subEditorDetail" hidden>
+          <div class="insp-head">
+            <div class="insp-title-wrap">
+              <h2 id="subTitle"></h2>
+              <div class="insp-meta" id="subMeta"></div>
+            </div>
+            <div class="tone-badge" id="subTone"></div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="subCurve"></canvas>
+            <div class="chart-tip" id="subTip" hidden></div>
+            <div class="chart-legend">
+              <span><i class="lg lg-single"></i>F0 曲线</span>
+              <span><i class="lg lg-peak"></i>圈选句 · 有效切点</span>
+            </div>
+          </div>
+          <div id="subVersions" class="sub-versions"></div>
+          <div class="sub-actions">
+            <button class="btn btn-primary" id="btnSubSend">送审本句</button>
+            <span class="sub-note" id="subSendNote"></span>
+          </div>
+        </div>
+      </div>
+      <div class="sub-review">
+        <div class="sub-col-head">校对席 · 逐句核对</div>
+        <div class="sub-review-body" id="subReview"></div>
+      </div>
+    </div>
+  </section>
+
   <div class="modal-backdrop" id="recordModal" hidden>
     <div class="modal-card">
       <button class="modal-x" id="recCloseX">×</button>
@@ -137,7 +189,7 @@
   </div>
 
   <footer class="footer">
-    ToneLab 声调训练与曲线判读台 · Node 零依赖 · 语料/产物位于 <code>/workspace/data</code> 与 <code>/workspace/artifacts</code> ·
+    ToneLab 声调训练与曲线判读台 · 字幕歧义转交（编辑圈选 / 整集批量 → 校对逐句退回）· Node 零依赖 ·
     验收命令 <code>bash scripts/run_acceptance.sh</code>（taskset 三核，全项约 10 秒）
   </footer>
 

@@ -31,6 +31,22 @@ function runNode(args, label) {
   return wallMs;
 }
 
+function runNodeWithCpus(args, label, cpus) {
+  const hasTaskset = (() => {
+    try { execSync('command -v taskset', { stdio: 'ignore' }); return true; } catch { return false; }
+  })();
+  if (!hasTaskset) return runNode(args, label);
+  console.log(`\n=== ${label}: taskset -c ${cpus} node ${args.join(' ')} ===`);
+  const t0 = performance.now();
+  const res = spawnSync('taskset', ['-c', cpus, NODE, ...args], { cwd: WORKSPACE, stdio: 'inherit', env: process.env });
+  const wallMs = Math.round(performance.now() - t0);
+  if (res.status !== 0) {
+    throw new Error(`${label} failed with exit code ${res.status}`);
+  }
+  console.log(`=== ${label} finished in ${wallMs} ms ===`);
+  return wallMs;
+}
+
 function readAffinity() {
   try {
     const out = execSync(`taskset -pc ${process.pid}`, { encoding: 'utf8' }).trim();
@@ -41,7 +57,7 @@ function readAffinity() {
   }
 }
 
-function main() {
+async function main() {
   const startedAt = Date.now();
   const affinity = readAffinity();
   console.log(`[accept] workspace=${WORKSPACE}`);
@@ -66,6 +82,9 @@ function main() {
     'reproducibility rerun (single)',
   );
 
+  // 3b. Whole-episode subtitle handoff benchmark pinned to four cores.
+  const subtitleWallMs = runNodeWithCpus([path.join('tools', 'subtitle-batch.mjs')], 'subtitle batch on 4 cores', '0,1,2,3');
+
   // 4. Annotate timing with the actual core pinning for the performance check.
   const timingFile = path.join(ARTIFACT_DIR, 'timing.json');
   let timing = null;
@@ -85,12 +104,13 @@ function main() {
   }
 
   // 5. Contract verification.
-  const report = runVerification();
+  const report = await runVerification();
   report.environment = {
     affinity,
     pinnedCores: timing?.pinnedCores ?? null,
     trainAllWallMs: trainWallMs,
     reproWallMs,
+    subtitleBenchWallMs: subtitleWallMs,
     acceptanceElapsedMs: Date.now() - startedAt,
     hostCpus: os.cpus().length,
   };

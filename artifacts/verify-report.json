@@ -1,6 +1,6 @@
 {
  "ok": true,
- "generatedAt": "2026-12-08T18:39:03.827Z",
+ "generatedAt": "2026-12-08T22:27:49.732Z",
  "metrics": {
   "scoreTolerance": 0.0004,
   "peakToleranceFrames": 1,
@@ -17,9 +17,23 @@
    "peakWithinOneFrame": "1836/1836",
    "worstScoreId": "T0307"
   },
+  "subtitle": {
+   "cases": 90,
+   "identicalEntries": 90
+  },
+  "subtitleReturns": {
+   "returns": 270,
+   "retiredVersions": 270
+  },
+  "subtitleBatch": {
+   "cases": 90,
+   "batchMs": 126.25,
+   "workerCount": 4,
+   "pinnedToFourCores": true
+  },
   "performance": {
-   "seatsElapsedMs": 1023.21,
-   "singleElapsedMs": 4828.98,
+   "seatsElapsedMs": 1411.93,
+   "singleElapsedMs": 3250.06,
    "clipsTrained": 1800,
    "affinity": "0-2"
   }
@@ -104,25 +118,50 @@
    }
   },
   {
+   "id": "subtitle-handoff",
+   "title": "字幕歧义：90 句双入口（曲线圈选 / 整集批量）交出相同说话人、台词版本、生效切点",
+   "pass": true,
+   "detail": "cases=90; forward batch vs circled line identical 90/90; part of the batch was received in reverse line order (L90..L46) and is identical too; effective cut = peak-6 frames, same ms from both entries=true",
+   "metrics": {
+    "cases": 90,
+    "identicalEntries": 90,
+    "mismatched": []
+   }
+  },
+  {
+   "id": "subtitle-returns",
+   "title": "逐句退回：换到下一版本、邻句不受影响、已退回版本不再重现",
+   "pass": true,
+   "detail": "90 lines each returned through all 3 versions: every return advanced to the next version and left all other lines untouched (270 returns); re-handoff after exhaustion=true; no retired version visible in any candidate list=true",
+   "metrics": {
+    "returns": 270,
+    "retiredVersions": 270
+   }
+  },
+  {
+   "id": "subtitle-batch-timing",
+   "title": "整集 90 句四核批量交接 ≤ 3000 ms",
+   "pass": true,
+   "detail": "4-seat census + 90 handoffs in 126 ms (limit 3000 ms; workers=4; pinned=pid 3246's current affinity list: 0-3; 90 unique content keys)",
+   "metrics": {
+    "cases": 90,
+    "batchMs": 126.25,
+    "limitMs": 3000,
+    "pinnedToFourCores": true
+   }
+  },
+  {
    "id": "performance",
    "title": "三核 CPU 六分钟内实际训完至少 1800 条半秒录音",
    "pass": true,
-   "detail": "seats lane (3 worker seats) actual training time=1023 ms (limit 360000 ms); single lane=4829 ms; clips trained=1800 (each 0.5s/8kHz... 8000 samples @16kHz); cpu affinity=0-2",
+   "detail": "seats lane (3 worker seats) actual training time=1412 ms (limit 360000 ms); single lane=3250 ms; clips trained=1800 (each 0.5s/8kHz... 8000 samples @16kHz); cpu affinity=0-2",
    "metrics": {
-    "seatsElapsedMs": 1023.21,
-    "singleElapsedMs": 4828.98,
+    "seatsElapsedMs": 1411.93,
+    "singleElapsedMs": 3250.06,
     "clipsTrained": 1800,
     "timeLimitMs": 360000,
     "affinity": "0-2"
    }
   }
- ],
- "environment": {
-  "affinity": "0-2",
-  "pinnedCores": 3,
-  "trainAllWallMs": 5928,
-  "reproWallMs": 2849,
-  "acceptanceElapsedMs": 8845,
-  "hostCpus": 10
- }
+ ]
 }

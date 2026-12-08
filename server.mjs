@@ -8,6 +8,12 @@
 //   GET  /api/recorded             browser-recorded clips
 //   POST /api/record               upload 16 kHz mono WAV -> analyze + score
 //   GET  /audio/<relative wav>     corpus / recorded audio (Range supported)
+//   GET  /api/subtitle/episode     episode lines (speakers, versions, peaks, contour)
+//   POST /api/subtitle/handoff     editor circles one line -> review queue
+//   POST /api/subtitle/batch       whole-episode batch send (4 worker seats)
+//   GET  /api/subtitle/queue       review desk queue (pending handoffs)
+//   POST /api/subtitle/return      proofreading seat returns one line
+//   POST /api/subtitle/reset       reset episode state to initial versions
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -19,6 +25,22 @@ import { decodeWav, encodeWavPcm16 } from './src/wav.mjs';
 import { analyzeSamples } from './src/dsp.mjs';
 import { predictFromFeatures } from './src/model.mjs';
 import { runVerification, writeReport, ARTIFACT_DIR } from './tools/verify.mjs';
+import { loadManifest } from './src/train.mjs';
+import {
+  buildEpisode,
+  effectiveCut,
+  loadSubtitleState,
+  saveSubtitleState,
+  resetSubtitleState,
+  buildCurveHandoff,
+  buildBatchHandoffs,
+  batchOrder,
+  analyzeEpisodePeaks,
+  recordHandoff,
+  applyReturn,
+  queueItems,
+  subtitleSummary,
+} from './src/subtitle.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(WORKSPACE, 'web');
@@ -69,6 +91,39 @@ function loadRecorded() {
 function saveRecorded(list) {
   fs.writeFileSync(RECORDED_INDEX, JSON.stringify(list, null, 1));
 }
+
+// ---- subtitle episode (cached: same peaks feed both handoff entries) ----
+const subtitleCache = { episode: null, peaks: null, contours: null, censusMs: null };
+
+function subtitleEpisode() {
+  if (!subtitleCache.episode) {
+    subtitleCache.episode = buildEpisode(loadManifest());
+  }
+  return subtitleCache.episode;
+}
+
+async function subtitlePeaks() {
+  if (!subtitleCache.peaks) {
+    const t0 = performance.now();
+    const { peaks, contours } = await analyzeEpisodePeaks(subtitleEpisode());
+    subtitleCache.peaks = peaks;
+    subtitleCache.contours = contours;
+    subtitleCache.censusMs = Math.round(performance.now() - t0);
+  }
+  return subtitleCache.peaks;
+}
+
+function subtitleState() {
+  return loadSubtitleState(subtitleEpisode());
+}
+
+function subtitleStateOut(state, order = null) {
+  return { summary: subtitleSummary(subtitleEpisode(), state), queue: queueItems(subtitleEpisode(), state, order) };
+}
+
+// Rounds alternate flow direction: odd rounds run the whole-episode batch in
+// reverse line order, even rounds forward. The submitted set is identical.
+let subtitleRounds = 0;
 
 function serveStatic(res, urlPath) {
   let rel = decodeURIComponent(urlPath.split('?')[0]);
@@ -168,7 +223,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/verify' && (req.method === 'GET' || req.method === 'POST')) {
-      const report = runVerification();
+      const report = await runVerification();
       writeReport(report);
       return sendJson(res, 200, report);
     }
@@ -223,6 +278,106 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname.startsWith('/audio/')) {
       return serveAudio(req, res, pathname);
+    }
+
+    // ---- subtitle ambiguity handoff ----
+    if (pathname === '/api/subtitle/episode' && req.method === 'GET') {
+      const episode = subtitleEpisode();
+      const peaks = await subtitlePeaks();
+      const state = subtitleState();
+      return sendJson(res, 200, {
+        episodeId: episode.episodeId,
+        caseCount: episode.caseCount,
+        censusMs: subtitleCache.censusMs,
+        workerCount: 4,
+        lines: episode.lines.map((line) => ({
+          lineId: line.lineId,
+          lineNo: line.lineNo,
+          sourceClip: line.clip,
+          wav: line.wav,
+          tone: line.tone,
+          speaker: line.speaker,
+          peakFrame: peaks[line.lineId],
+          contourHz: subtitleCache.contours[line.lineId],
+          cut: effectiveCut(peaks[line.lineId]),
+          versions: line.versions.map((v) => ({
+            versionId: v.versionId,
+            text: v.text,
+            status: state.active[line.lineId] === v.versionId
+              ? 'active'
+              : (state.retired[line.lineId] || []).includes(v.versionId) ? 'retired' : 'available',
+          })),
+        })),
+        ...subtitleStateOut(state),
+      });
+    }
+
+    if (pathname === '/api/subtitle/handoff' && req.method === 'POST') {
+      const body = JSON.parse(String(await readBody(req) || '{}'));
+      const line = subtitleEpisode().lineById.get(body.lineId);
+      if (!line) return sendJson(res, 404, { error: `unknown line ${body.lineId}` });
+      const peaks = await subtitlePeaks();
+      const state = subtitleState();
+      const payload = buildCurveHandoff({ episode: subtitleEpisode(), state, line, peakFrame: peaks[line.lineId] });
+      if (payload.status === 'pending') recordHandoff(state, payload);
+      saveSubtitleState(state);
+      return sendJson(res, 200, { handoff: payload, ...subtitleStateOut(state) });
+    }
+
+    if (pathname === '/api/subtitle/batch' && req.method === 'POST') {
+      const t0 = performance.now();
+      const peaks = await subtitlePeaks();
+      const state = subtitleState();
+      const reverseHalf = subtitleRounds % 2 === 0;
+      subtitleRounds++;
+      const order = batchOrder(subtitleEpisode(), { reverseHalf });
+      const handoffs = buildBatchHandoffs({ episode: subtitleEpisode(), state, peaks, order });
+      let submitted = 0;
+      for (const h of handoffs) {
+        if (h.status !== 'pending') continue;
+        const queued = state.queue[h.lineId];
+        // A whole-episode round resubmits the current active version with a
+        // fresh effective cut; entries whose line already moved on are left
+        // untouched.
+        if (queued && queued.versionId !== (h.lineVersion && h.lineVersion.versionId)) continue;
+        recordHandoff(state, h);
+        submitted++;
+      }
+      saveSubtitleState(state);
+      return sendJson(res, 200, {
+        episodeId: subtitleEpisode().episodeId,
+        caseCount: handoffs.length,
+        submitted,
+        skippedExhausted: handoffs.filter((h) => h.status !== 'pending').length,
+        workerCount: 4,
+        order: reverseHalf ? 'reverse-half' : 'forward',
+        batchMs: Math.round(performance.now() - t0),
+        contentKeys: handoffs.map((h) => ({ lineId: h.lineId, contentKey: h.contentKey, handoffId: h.handoffId })),
+        handoffs,
+        ...subtitleStateOut(state, order),
+      });
+    }
+
+    if (pathname === '/api/subtitle/queue' && req.method === 'GET') {
+      return sendJson(res, 200, subtitleStateOut(subtitleState(), batchOrder(subtitleEpisode(), { reverseHalf: false })));
+    }
+
+    if (pathname === '/api/subtitle/return' && req.method === 'POST') {
+      const body = JSON.parse(String(await readBody(req) || '{}'));
+      const state = subtitleState();
+      try {
+        const result = applyReturn(subtitleEpisode(), state, body);
+        saveSubtitleState(state);
+        return sendJson(res, 200, { ...result, ...subtitleStateOut(state) });
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { error: err.message });
+      }
+    }
+
+    if (pathname === '/api/subtitle/reset' && req.method === 'POST') {
+      const state = resetSubtitleState(subtitleEpisode());
+      subtitleRounds = 0;
+      return sendJson(res, 200, subtitleStateOut(state));
     }
 
     if (req.method === 'GET') return serveStatic(res, pathname);

@@ -13,6 +13,9 @@ const state = {
   seats: null,
   report: null,
   recorded: [],
+  subtitle: null,          // episode + summary + queue from /api/subtitle/episode
+  subSelectedId: null,
+  subCircling: false,
   rows: new Map(),   // id -> unified row
   tab: 'train',
   page: 1,
@@ -52,6 +55,7 @@ async function boot() {
     state.seats = seats;
     state.report = report;
     state.recorded = Array.isArray(recorded) ? recorded : [];
+    state.subtitle = await getJson('/api/subtitle/episode').catch(() => null);
     buildRows();
     renderKpis();
     renderVerify();
@@ -59,6 +63,7 @@ async function boot() {
     drawLossChart();
     switchTab('train');
     renderRecordedCount();
+    renderSubtitle();
     bindUi();
     if (state.recorded.length) {
       // keep count fresh; nothing auto-selected
@@ -137,6 +142,9 @@ function renderKpis() {
   const checksTotal = r?.checks?.length ?? 0;
   const heldAcc = state.single?.heldMetrics?.accuracy;
   const initFp = state.single?.init?.fingerprint || '—';
+  const sub = r?.metrics?.subtitle;
+  const subRet = r?.metrics?.subtitleReturns;
+  const subBatch = r?.metrics?.subtitleBatch;
 
   const cards = [
     { label: '训练录音（等长）', value: '1800 条', sub: '升调 900 · 降调 900 · 0.5s · 16kHz' },
@@ -146,6 +154,9 @@ function renderKpis() {
     { label: '峰位最大差', value: `${eq.maxPeakFrameDiff ?? '—'} 帧`, sub: '阈值 ≤ 1 帧（10ms/帧）', cls: (eq.maxPeakFrameDiff <= 1) ? 'good' : 'warn' },
     { label: '调型一致', value: eq.typeAgreement || '—', sub: `预测一致 ${eq.predictionAgreement || '—'}`, cls: 'good' },
     { label: '三席实际训练', value: perf.seatsElapsedMs != null ? (perf.seatsElapsedMs / 1000).toFixed(2) + 's' : '—', sub: `限 360s · 亲和 ${perf.affinity || '未绑定'}`, cls: 'good' },
+    { label: '字幕歧义双入口', value: sub ? `${sub.identicalEntries}/${sub.cases}` : '—', sub: '圈选 / 整集批量交出相同说话人·版本·切点', cls: sub && sub.identicalEntries === sub.cases ? 'good' : 'warn' },
+    { label: '字幕逐句退回', value: subRet ? `${subRet.returns} 次` : '—', sub: '邻句不动 · 已退回版本不再重现', cls: 'good' },
+    { label: '四核批量交接', value: subBatch?.batchMs != null ? `${subBatch.batchMs} ms` : '—', sub: `限 3000 ms · ${subBatch?.workerCount ?? 4} 席`, cls: 'good' },
     { label: '验收结论', value: overall == null ? '未运行' : overall ? '全部通过' : '存在失败', sub: `${checksPass}/${checksTotal} 项检查`, cls: overall ? 'good' : 'fail' },
   ];
   $('#kpis').innerHTML = cards.map((c) => `
@@ -195,12 +206,14 @@ function bindUi() {
     }
   });
 
+  bindSubtitleUi();
+
   // Curve hover.
   const canvas = $('#curveChart');
   canvas.addEventListener('mousemove', onCurveHover);
   canvas.addEventListener('mouseleave', () => { state.curveHoverFrame = null; $('#chartTip').hidden = true; drawCurve(); });
 
-  window.addEventListener('resize', () => { drawCurve(); drawLossChart(); });
+  window.addEventListener('resize', () => { drawCurve(); drawLossChart(); drawSubCurve(); });
 }
 
 function switchTab(tab) {
@@ -209,7 +222,10 @@ function switchTab(tab) {
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   const showFilters = tab === 'train' || tab === 'reconcile';
   $('#filters').style.display = showFilters ? 'flex' : 'none';
+  $('.layout').style.display = tab === 'subtitle' ? 'none' : '';
+  $('#subtitlePanel').hidden = tab !== 'subtitle';
   renderList();
+  if (tab === 'subtitle') renderSubtitle();
 }
 
 function renderRecordedCount() {
@@ -817,6 +833,387 @@ async function rerunVerify() {
   } finally {
     btn.disabled = false;
     btn.textContent = '重新校验';
+  }
+}
+
+/* ---------------- subtitle ambiguity handoff ---------------- */
+
+function subLine(id) {
+  return state.subtitle?.lines?.find((l) => l.lineId === id) || null;
+}
+
+
+
+function activeVersionOf(line) {
+  return line.versions.find((v) => v.status === 'active') || null;
+}
+
+function bindSubtitleUi() {
+  $('#btnSubBatch').addEventListener('click', sendWholeEpisode);
+  $('#btnSubReset').addEventListener('click', resetSubtitleRound);
+  $('#btnSubSend').addEventListener('click', sendSelectedLine);
+
+  $('#subLines').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-sub-line]');
+    if (btn) selectSubLine(btn.dataset.subLine);
+  });
+
+  $('#subReview').addEventListener('click', (e) => {
+    const play = e.target.closest('[data-sub-play]');
+    if (play) return playSubClip(play.dataset.subPlay);
+    const prev = e.target.closest('[data-sub-prev]');
+    if (prev) return playSubNeighbor(prev.dataset.subPrev, 'prev');
+    const next = e.target.closest('[data-sub-next]');
+    if (next) return playSubNeighbor(next.dataset.subNext, 'next');
+    const ret = e.target.closest('[data-sub-return]');
+    if (ret) return returnLine(ret.dataset.subReturn);
+    const focus = e.target.closest('[data-sub-focus]');
+    if (focus) return selectSubLine(focus.dataset.subFocus);
+  });
+
+  const cv = $('#subCurve');
+  cv.addEventListener('pointerdown', (e) => {
+    const line = subLine(state.subSelectedId);
+    if (!line) return;
+    state.subCircling = true;
+    try { cv.setPointerCapture(e.pointerId); } catch { /* no-op */ }
+    drawSubCurve();
+    $('#subSendNote').textContent = '已圈选本句，可送审';
+  });
+  cv.addEventListener('pointerup', () => {
+    if (state.subCircling) {
+      state.subCircling = false;
+      drawSubCurve();
+    }
+  });
+  cv.addEventListener('pointermove', onSubCurveHover);
+  cv.addEventListener('pointerleave', () => { $('#subTip').hidden = true; });
+}
+
+function selectSubLine(lineId) {
+  const line = subLine(lineId);
+  if (!line) return;
+  state.subSelectedId = lineId;
+  $('#subEmpty').hidden = true;
+  $('#subEditorDetail').hidden = false;
+  renderSubSelection();
+  previewSubAudio(line);
+  drawSubCurve();
+}
+
+function renderSubtitle() {
+  const sub = state.subtitle;
+  if (!sub) {
+    $('#subLines').innerHTML = emptyListHtml('字幕转交数据不可用（需先运行语料生成 / 训练）');
+    $('#subReview').innerHTML = '';
+    return;
+  }
+  $('#subCount').textContent = sub.caseCount;
+  renderSubLineList();
+  renderSubReview();
+  renderSubSelection();
+  updateSubMeta();
+  if (state.tab === 'subtitle') drawSubCurve();
+}
+
+function renderSubLineList() {
+  const lines = state.subtitle.lines;
+  $('#subLines').innerHTML = lines.map((line) => {
+    const active = activeVersionOf(line);
+    const contact = Object.entries(state.subtitle.queue || {}).find(([, v]) => v.lineId === line.lineId)?.[1];
+    const retired = line.versions.filter((v) => v.status === 'retired').length;
+    return `<div class="sub-line ${state.subSelectedId === line.lineId ? 'active' : ''}" data-sub-line="${line.lineId}" role="button" tabindex="0">
+      <span class="sub-ln">${line.lineId}</span>
+      <span class="sub-spk">${escapeHtml(line.speaker.name)}</span>
+      <span class="sub-text">${active ? escapeHtml(active.text) : '<span class="muted">全部版本已退回</span>'}</span>
+      <span class="sub-badges">
+        ${contact ? `<span class="tag seat">已送审</span>` : ''}
+        ${retired ? `<span class="tag fall">退回×${retired}</span>` : ''}
+      </span>
+    </div>`;
+  }).join('');
+}
+
+function updateSubMeta() {
+  const s = state.subtitle?.summary;
+  if (!s) return;
+  $('#subBatchMeta').textContent = s
+    ? `${s.cases} 句 · 待审 ${s.pendingReview} · 已退回 ${s.returnedLines} 句（${s.retiredVersions} 版）`
+    : '—';
+}
+
+function renderSubSelection() {
+  const line = subLine(state.subSelectedId);
+  if (!line) return;
+  const active = activeVersionOf(line);
+  $('#subTitle').textContent = `${line.lineId}　${line.speaker.name}`;
+  $('#subMeta').innerHTML = `
+    <span>来源：${line.sourceClip} · 0.5s · ${line.tone}</span>
+    <span>说话人 <b>${escapeHtml(line.speaker.name)}（${line.speaker.id}）</b></span>
+    <span>有效切点：第 <b>${line.cut.frame}</b> 帧 · ${line.cut.ms} ms</span>`;
+  const badge = $('#subTone');
+  badge.className = 'tone-badge ' + (active ? 'rec' : 'fall');
+  badge.textContent = active ? '待定台词' : '无可送审版本';
+  $('#subVersions').innerHTML = line.versions.map((v) => `
+    <div class="sub-version ${v.status}">
+      <span class="sv-id">${v.versionId}</span>
+      <span class="sv-text">${escapeHtml(v.text)}</span>
+      <span class="sv-status">${v.status === 'active' ? '当前版本' : v.status === 'retired' ? '已退回·不可重现' : '备选'}</span>
+    </div>`).join('');
+  const queueEntry = Object.entries(state.subtitle.queue || {}).find(([, q]) => q.lineId === line.lineId)?.[1];
+  $('#subSendNote').textContent = queueEntry
+    ? `已在审核队列 · 入口 ${queueEntry.entry === 'curve' ? '曲线圈选' : '整集批量'}`
+    : (active ? '' : '本句三个版本均已退回，无法再送审');
+  $('#btnSubSend').disabled = !active;
+}
+
+function previewSubAudio(line) {
+  const player = $('#player');
+  player.src = `/audio/${String(line.wav).replace(/^audio\//, '')}`;
+  try { player.load(); } catch { /* no-op */ }
+  safePlay(player);
+}
+
+function drawSubCurve() {
+  const canvas = $('#subCurve');
+  if (!canvas) return;
+  const line = subLine(state.subSelectedId);
+  const { ctx, w, h } = prepCanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+  if (!line) return;
+  const contour = line.contourHz;
+  const F = contour.length;
+  const M = { l: 46, r: 18, t: 18, b: 34 };
+  const pw = w - M.l - M.r;
+  const ph = h - M.t - M.b;
+  const mn = Math.min(...contour);
+  const mx = Math.max(...contour);
+  const lo = Math.min(90, mn - 10);
+  const hi = Math.max(280, mx + 10);
+  const X = (f) => M.l + (f / (F - 1)) * pw;
+  const Y = (hz) => M.t + (1 - (hz - lo) / (hi - lo)) * ph;
+
+  ctx.font = '11px ui-monospace, monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (const gz of [100, 150, 200, 250]) {
+    if (gz < lo || gz > hi) continue;
+    const y = Y(gz);
+    ctx.strokeStyle = '#eef1f8';
+    ctx.beginPath(); ctx.moveTo(M.l, y); ctx.lineTo(w - M.r, y); ctx.stroke();
+    ctx.fillStyle = '#8a94a6';
+    ctx.fillText(String(gz), M.l - 7, y);
+  }
+  ctx.strokeStyle = '#1c7ed6';
+  ctx.lineWidth = 2.4;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  contour.forEach((v, i) => (i === 0 ? ctx.moveTo(X(i), Y(v)) : ctx.lineTo(X(i), Y(v))));
+  ctx.stroke();
+
+  // The circled line: highlight the span around the effective cut point.
+  const cut = line.cut.frame;
+  const left = Math.max(0, cut - 4);
+  const right = Math.min(F - 1, cut + 4);
+  ctx.fillStyle = 'rgba(224,49,49,.10)';
+  ctx.fillRect(X(left), M.t, X(right) - X(left), h - M.b - M.t);
+  if (state.subCircling) {
+    ctx.strokeStyle = 'var(--peak)';
+    ctx.lineWidth = 2.6;
+    ctx.setLineDash([6, 3]);
+    ctx.strokeRect(X(left), M.t + 1, Math.max(6, X(right) - X(left)), h - M.b - M.t - 2);
+    ctx.setLineDash([]);
+  }
+  const cx = X(cut);
+  ctx.strokeStyle = 'rgba(224,49,49,.8)';
+  ctx.lineWidth = 1.6;
+  ctx.setLineDash([5, 4]);
+  ctx.beginPath(); ctx.moveTo(cx, M.t); ctx.lineTo(cx, h - M.b); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#e03131';
+  ctx.beginPath(); ctx.arc(cx, Y(contour[cut]), 4.5, 0, Math.PI * 2); ctx.fill();
+  const label = `切点 #${cut} · ${line.cut.ms}ms`;
+  ctx.font = 'bold 12px sans-serif';
+  const tw = ctx.measureText(label).width + 16;
+  let lx = cx - tw / 2;
+  lx = Math.max(M.l, Math.min(w - M.r - tw, lx));
+  ctx.fillStyle = '#e03131';
+  roundRect(ctx, lx, M.t - 2, tw, 22, 6); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, lx + 8, M.t + 9);
+}
+
+function onSubCurveHover(e) {
+  const line = subLine(state.subSelectedId);
+  const tip = $('#subTip');
+  if (!line) return;
+  const rect = $('#subCurve').getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const M = 46;
+  const pw = rect.width - M - 18;
+  const F = line.contourHz.length;
+  const f = Math.max(0, Math.min(F - 1, Math.round(((x - M) / pw) * (F - 1))));
+  tip.hidden = false;
+  tip.innerHTML = `帧 #${f}（起点 ${f * 10}ms）<br>${line.contourHz[f].toFixed(1)} Hz`;
+  let tx = x + 14;
+  if (tx + 170 > rect.width) tx = x - 170;
+  tip.style.left = `${Math.max(4, tx)}px`;
+  tip.style.top = `${Math.max(4, e.clientY - rect.top - 30)}px`;
+}
+
+async function postJson(url, body = {}) {
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `${url} -> ${res.status}`);
+  return data;
+}
+
+function applySubtitleResponse(data) {
+  if (!state.subtitle) state.subtitle = { lines: [] };
+  if (data.summary) state.subtitle.summary = data.summary;
+  if (data.queue) state.subtitle.queue = data.queue;
+  if (Array.isArray(data.handoffs) && data.handoffs.length) {
+    for (const h of data.handoffs) {
+      const line = subLine(h.lineId);
+      if (!line) continue;
+      line.versions.forEach((v) => {
+        if (v.status !== 'retired') v.status = h.lineVersion && h.lineVersion.versionId === v.versionId ? 'active' : 'available';
+      });
+    }
+  }
+  renderSubtitle();
+}
+
+async function sendSelectedLine() {
+  const line = subLine(state.subSelectedId);
+  if (!line) return;
+  try {
+    const data = await postJson('/api/subtitle/handoff', { lineId: line.lineId });
+    applySubtitleResponse(data);
+    $('#subSendNote').textContent = `已送审 ${line.lineId} · 交接编号 ${data.handoff.handoffId.slice(0, 9)}`;
+  } catch (err) {
+    $('#subSendNote').textContent = '送审失败：' + err.message;
+  }
+}
+
+async function sendWholeEpisode() {
+  const btn = $('#btnSubBatch');
+  const t0 = performance.now();
+  btn.disabled = true;
+  btn.textContent = '批量送审中…';
+  try {
+    const data = await postJson('/api/subtitle/batch');
+    applySubtitleResponse(data);
+    const wall = Math.round(performance.now() - t0);
+    $('#subBatchMeta').textContent = `整集 ${data.caseCount} 句已送审 · ${data.submitted} 句入队 · 4 席 · 耗时 ${wall} ms`;
+  } catch (err) {
+    $('#subBatchMeta').textContent = '批量送审失败：' + err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '整集批量送审';
+  }
+}
+
+async function resetSubtitleRound() {
+  try {
+    const data = await postJson('/api/subtitle/reset');
+    state.subtitle.summary = data.summary;
+    state.subtitle.queue = data.queue;
+    for (const line of state.subtitle.lines) {
+      line.versions.forEach((v, i) => { v.status = i === 0 ? 'active' : 'available'; });
+    }
+    state.subSelectedId = null;
+    $('#subEmpty').hidden = false;
+    $('#subEditorDetail').hidden = true;
+    renderSubtitle();
+  } catch (err) {
+    $('#subBatchMeta').textContent = '重置失败：' + err.message;
+  }
+}
+
+function renderSubReview() {
+  const queue = state.subtitle?.queue || {};
+  const entries = Object.values(queue).sort((a, b) => a.lineId.localeCompare(b.lineId));
+  if (!entries.length) {
+    $('#subReview').innerHTML = `<div class="empty-state" style="padding:34px 12px"><p>暂无待审句</p><p class="muted">编辑圈选或整集批量送审后，句子会出现在这里</p></div>`;
+    return;
+  }
+  $('#subReview').innerHTML = entries.map((q) => {
+    const line = subLine(q.lineId);
+    if (!line) return '';
+    const active = activeVersionOf(line);
+    const alternatives = line.versions.filter((v) => v.status === 'available');
+    return `<div class="sub-review-card" data-sub-card="${q.lineId}">
+      <div class="src-top">
+        <span class="src-id">${q.lineId} · ${escapeHtml(line.speaker.name)}</span>
+        <span class="tag seat">入口·${q.entry === 'curve' ? '圈选' : '批量'}</span>
+      </div>
+      <div class="src-versions">
+        <div class="sv-active"><b>当前</b> ${active ? escapeHtml(active.text) : '—'} <span class="mono">${active ? active.versionId : ''}</span></div>
+        ${alternatives.map((v) => `<div class="sv-alt">备选 ${escapeHtml(v.text)} <span class="mono">${v.versionId}</span></div>`).join('')}
+      </div>
+      <div class="src-cut">有效切点 帧#${line.cut.frame} · ${line.cut.ms}ms · 说话人 ${line.speaker.id}</div>
+      <div class="src-actions">
+        <button class="btn btn-small" data-sub-prev="${q.lineId}">◀ 上句</button>
+        <button class="btn btn-small" data-sub-play="${line.lineId}">▶ 试听本句</button>
+        <button class="btn btn-small" data-sub-next="${q.lineId}">下句 ▶</button>
+        <button class="btn btn-small btn-danger" data-sub-return="${line.lineId}">退回本句</button>
+        <button class="btn btn-small" data-sub-focus="${line.lineId}">定位</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function neighborsOf(line) {
+  const lines = state.subtitle?.lines || [];
+  const idx = lines.findIndex((l) => l.lineId === line.lineId);
+  return { prev: idx > 0 ? lines[idx - 1] : null, next: idx >= 0 && idx < lines.length - 1 ? lines[idx + 1] : null };
+}
+
+function playSubClip(lineId) {
+  const line = subLine(lineId);
+  if (!line) return;
+  const player = $('#player');
+  player.src = `/audio/${String(line.wav).replace(/^audio\//, '')}`;
+  try { player.load(); } catch { /* no-op */ }
+  safePlay(player);
+}
+
+function playSubNeighbor(lineId, dir) {
+  const line = subLine(lineId);
+  if (!line) return;
+  const n = neighborsOf(line)[dir];
+  if (!n) {
+    $('#subBatchMeta').textContent = dir === 'prev' ? '已是本集第一句' : '已是本集最后一句';
+    return;
+  }
+  playSubClip(n.lineId);
+  $('#subBatchMeta').textContent = `试听${dir === 'prev' ? '上' : '下'}句：${n.lineId}（${n.sourceClip}）`;
+}
+
+async function returnLine(lineId) {
+  try {
+    const data = await postJson('/api/subtitle/return', { lineId });
+    const line = subLine(lineId);
+    const returned = data.returnedVersionId;
+    applySubtitleResponse(data);
+    const next = data.activeVersionId;
+    if (line) {
+      const rv = line.versions.find((x) => x.versionId === returned);
+      if (rv) rv.status = 'retired';
+      line.versions.forEach((x) => {
+        if (x.versionId !== returned && x.status !== 'retired') {
+          x.status = x.versionId === next ? 'active' : 'available';
+        }
+      });
+    }
+    renderSubtitle();
+    $('#subBatchMeta').textContent = next
+      ? `已退回 ${lineId} 的 ${returned}，下一版 ${next}；邻句未动`
+      : `已退回 ${lineId} 的 ${returned}，该句版本已全部退回`;
+  } catch (err) {
+    $('#subBatchMeta').textContent = '退回失败：' + err.message;
   }
 }
 
