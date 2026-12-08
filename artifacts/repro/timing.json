@@ -1,0 +1,18 @@
+{
+ "startedAt": "2026-12-08T18:39:00.944Z",
+ "platform": "linux-arm64",
+ "logicalCpus": 10,
+ "modes": {
+  "single": {
+   "elapsedMs": 2801.56,
+   "wallMs": 2818,
+   "file": "/workspace/artifacts/repro/train-single.json",
+   "finalFingerprint": "fp_89e2cc53"
+  }
+ },
+ "clipsTrain": 1800,
+ "clipsHeld": 36,
+ "updateCount": 4,
+ "batchSize": 450,
+ "finishedAt": "2026-12-08T18:39:03.763Z"
+}

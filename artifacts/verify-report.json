@@ -1,0 +1,128 @@
+{
+ "ok": true,
+ "generatedAt": "2026-12-08T18:39:03.827Z",
+ "metrics": {
+  "scoreTolerance": 0.0004,
+  "peakToleranceFrames": 1,
+  "timeLimitMs": 360000,
+  "equivalence": {
+   "comparedClips": 1836,
+   "maxScoreDiff": 2.220446049250313e-16,
+   "heldMaxScoreDiff": 4.163336342344337e-17,
+   "maxPeakFrameDiff": 0,
+   "heldMaxPeakFrameDiff": 0,
+   "maxContourHzDiffRounded": 0,
+   "typeAgreement": "1836/1836",
+   "predictionAgreement": "1836/1836",
+   "peakWithinOneFrame": "1836/1836",
+   "worstScoreId": "T0307"
+  },
+  "performance": {
+   "seatsElapsedMs": 1023.21,
+   "singleElapsedMs": 4828.98,
+   "clipsTrained": 1800,
+   "affinity": "0-2"
+  }
+ },
+ "checks": [
+  {
+   "id": "corpus",
+   "title": "语料：1800 条等长半秒录音 + 36 条留出句，WAV 全部可播放",
+   "pass": true,
+   "detail": "train=1800 (升900/降900), held=36 (升18/降18); sr=16000, samples=8000 (0.5s), wavFiles=all present",
+   "metrics": {
+    "trainCount": 1800,
+    "heldCount": 36,
+    "wavAllPresent": true
+   }
+  },
+  {
+   "id": "fixed-updates",
+   "title": "固定初始状态（零权重+固定种子），双方各完成四次等量 450 条更新",
+   "pass": true,
+   "detail": "updates single=4 seats=4; batch sizes=450/450/450/450; init fingerprint fp_537319ad (both lanes identical); order/batch memberships identical; unique ids covered=1800",
+   "metrics": {
+    "updateCount": 4,
+    "batchSizes": [
+     450,
+     450,
+     450,
+     450
+    ],
+    "initFingerprint": "fp_537319ad",
+    "finalFingerprintSingle": "fp_89e2cc53",
+    "finalFingerprintSeats": "fp_89e2cc53"
+   }
+  },
+  {
+   "id": "reconcile",
+   "title": "打散同批录音后按原号对回（1800/1800，席位映射可追溯）",
+   "pass": true,
+   "detail": "shuffled order is a permutation of T0001..T1800: true; seatMap entries=1800 (census/grad seats 0-2 recorded); every result keyed by id carries the matching 原号/label: true; canonical 1836 ids aligned",
+   "metrics": {
+    "mappedCount": 1800,
+    "orderPermutation": true,
+    "origAlignment": true
+   }
+  },
+  {
+   "id": "equivalence",
+   "title": "三席混批 vs 单路参考：调型一致、峰位≤1帧、分数最大差≤0.0004",
+   "pass": true,
+   "detail": "compared=1836 (train 1800 + held 36); max|Δscore|=2.220e-16 (held 4.163e-17, worst T0307); max|ΔpeakFrame|=0 (held 0); max contour Hz diff=0; shape agree 1836/1836; pred agree 1836/1836",
+   "metrics": {
+    "comparedClips": 1836,
+    "maxScoreDiff": 2.220446049250313e-16,
+    "heldMaxScoreDiff": 4.163336342344337e-17,
+    "maxPeakFrameDiff": 0,
+    "heldMaxPeakFrameDiff": 0,
+    "maxContourHzDiffRounded": 0,
+    "typeAgreement": "1836/1836",
+    "predictionAgreement": "1836/1836",
+    "peakWithinOneFrame": "1836/1836",
+    "worstScoreId": "T0307"
+   }
+  },
+  {
+   "id": "heldout",
+   "title": "36 条留出句逐条可试听，调型判读与真值一致、峰位合法",
+   "pass": true,
+   "detail": "held=36; audio present=true; rule shape matches truth=true; model pred matches truth=true; contour frames=49",
+   "metrics": {
+    "heldCount": 36,
+    "heldAccuracy": 1,
+    "heldLoss": 0.067209
+   }
+  },
+  {
+   "id": "reproducibility",
+   "title": "固定初始状态重跑：权重指纹与逐句分数复现",
+   "pass": true,
+   "detail": "init fp fp_537319ad; final fp fp_89e2cc53 vs fp_89e2cc53; max score drift=0",
+   "metrics": {
+    "reproMaxScoreDiff": 0
+   }
+  },
+  {
+   "id": "performance",
+   "title": "三核 CPU 六分钟内实际训完至少 1800 条半秒录音",
+   "pass": true,
+   "detail": "seats lane (3 worker seats) actual training time=1023 ms (limit 360000 ms); single lane=4829 ms; clips trained=1800 (each 0.5s/8kHz... 8000 samples @16kHz); cpu affinity=0-2",
+   "metrics": {
+    "seatsElapsedMs": 1023.21,
+    "singleElapsedMs": 4828.98,
+    "clipsTrained": 1800,
+    "timeLimitMs": 360000,
+    "affinity": "0-2"
+   }
+  }
+ ],
+ "environment": {
+  "affinity": "0-2",
+  "pinnedCores": 3,
+  "trainAllWallMs": 5928,
+  "reproWallMs": 2849,
+  "acceptanceElapsedMs": 8845,
+  "hostCpus": 10
+ }
+}

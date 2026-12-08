@@ -23,3 +23,7 @@ __pycache__/
 *.log
 .env
 .env.*
+
+# Local microphone capture state
+/data/audio/recorded/
+/artifacts/recorded.json

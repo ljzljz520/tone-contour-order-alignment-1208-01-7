@@ -1,0 +1,21 @@
+{
+  "name": "tonelab-tone-training",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "声调训练与曲线判读工具：升/降调等长语料，单路与三席混批训练，点击试听+调型/峰位判读，含36留出句与验收校验",
+  "scripts": {
+    "gen": "node src/corpus.mjs",
+    "gen:force": "node src/corpus.mjs --force",
+    "train": "node src/train.mjs --mode all",
+    "train:single": "node src/train.mjs --mode single",
+    "train:seats": "node src/train.mjs --mode seats",
+    "verify": "node tools/verify.mjs",
+    "accept": "bash scripts/run_acceptance.sh",
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

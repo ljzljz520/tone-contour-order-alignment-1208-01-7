@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>声调训练与曲线判读台 · ToneLab</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">调</div>
+      <div>
+        <h1>声调训练与曲线判读台</h1>
+        <div class="brand-sub">升调 / 降调 · 单路参考 vs 三席混批 · 固定初始状态 · 四次等量更新</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="pin-chip" id="pinChip" title="验收运行时的 CPU 亲和性">三核验收</span>
+      <button class="btn" id="btnVerifyTop">重新校验</button>
+      <button class="btn btn-primary" id="btnRecordTop">● 麦克风录入</button>
+    </div>
+  </header>
+
+  <section class="kpis" id="kpis" aria-label="关键指标"></section>
+
+  <main class="layout">
+    <section class="panel list-panel">
+      <nav class="tabs" id="tabs">
+        <button class="tab active" data-tab="train">训练批 <span class="tab-n">1800</span></button>
+        <button class="tab" data-tab="held">留出句 <span class="tab-n">36</span></button>
+        <button class="tab" data-tab="reconcile">打散对回</button>
+        <button class="tab" data-tab="recorded">本次录入 <span class="tab-n" id="recCount">0</span></button>
+      </nav>
+      <div class="filters" id="filters">
+        <input type="search" id="searchInput" placeholder="搜原号 / 编号，如 307、T0307、H12">
+        <select id="toneFilter">
+          <option value="">全部调型</option>
+          <option value="1">升调</option>
+          <option value="0">降调</option>
+        </select>
+        <label class="autoplay-lbl"><input type="checkbox" id="autoplayChk" checked> 点击即试听</label>
+      </div>
+      <div class="list-body" id="listBody"></div>
+      <div class="pager" id="pager"></div>
+    </section>
+
+    <section class="panel inspector" id="inspectorPanel">
+      <div class="empty-state" id="inspectorEmpty">
+        <div class="empty-icon">🎧</div>
+        <p>点击左侧任一句（训练批 / 36 条留出句 / 录入句）</p>
+        <p class="muted">即可同时 <b>听原音</b>、看 <b>调型曲线</b> 与 <b>峰位</b>，并对照单路与三席结果</p>
+      </div>
+      <div id="inspector" hidden>
+        <div class="insp-head">
+          <div class="insp-title-wrap">
+            <h2 id="inspTitle"></h2>
+            <div class="insp-meta" id="inspMeta"></div>
+          </div>
+          <div class="tone-badge" id="inspTone"></div>
+        </div>
+
+        <div class="player-row">
+          <button class="play-btn" id="playBtn" title="播放 / 暂停">▶</button>
+          <audio id="player" controls preload="none"></audio>
+          <div class="player-note" id="playerNote"></div>
+        </div>
+
+        <div class="chart-wrap">
+          <canvas id="curveChart"></canvas>
+          <div class="chart-tip" id="chartTip" hidden></div>
+          <div class="chart-legend">
+            <span><i class="lg lg-single"></i>单路参考 F0</span>
+            <span><i class="lg lg-seats"></i>三席混批 F0</span>
+            <span><i class="lg lg-peak"></i>峰位</span>
+          </div>
+        </div>
+
+        <div class="peak-readout" id="peakReadout"></div>
+        <div class="score-grid" id="scoreGrid"></div>
+        <div class="mapping-box" id="mappingBox"></div>
+      </div>
+    </section>
+  </main>
+
+  <section class="panel train-panel">
+    <div class="panel-head">
+      <h2>训练动态：四次等量更新（每批 450 条）</h2>
+      <div class="head-meta" id="trainFingerprints"></div>
+    </div>
+    <div class="train-grid">
+      <div class="chart-wrap chart-small">
+        <canvas id="lossChart"></canvas>
+        <div class="chart-legend">
+          <span><i class="lg lg-single"></i>单路 loss</span>
+          <span><i class="lg lg-seats"></i>三席 loss</span>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="data-table" id="updateTable">
+          <thead>
+            <tr><th>更新</th><th>条件</th><th>批量</th><th>更新前 CE loss</th><th>本批准确率</th><th>梯度范数</th><th>更新后权重范数</th><th>席位分片</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel verify-panel">
+    <div class="panel-head">
+      <h2>验收校验（对应任务指标）</h2>
+      <div class="head-actions">
+        <span class="verify-overall" id="verifyOverall"></span>
+        <button class="btn" id="btnVerifyPanel">重新运行校验</button>
+      </div>
+    </div>
+    <div class="verify-list" id="verifyList"></div>
+  </section>
+
+  <div class="modal-backdrop" id="recordModal" hidden>
+    <div class="modal-card">
+      <button class="modal-x" id="recCloseX">×</button>
+      <h3>麦克风录入声调</h3>
+      <p class="muted">录音经重采样与居中裁剪 / 补零，归一为等长 0.5 秒（16 kHz · 8000 样点），再由固定初始状态训出的单路参考模型即时判读。</p>
+      <div class="record-controls">
+        <button class="btn btn-primary" id="recStart">● 开始录音</button>
+        <button class="btn btn-danger" id="recStop" disabled>■ 停止并判读</button>
+        <span class="rec-status" id="recStatus">就绪</span>
+      </div>
+      <canvas id="recWave" class="rec-wave"></canvas>
+      <div id="recResult"></div>
+      <div class="modal-foot">
+        <button class="btn" id="recClose">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <footer class="footer">
+    ToneLab 声调训练与曲线判读台 · Node 零依赖 · 语料/产物位于 <code>/workspace/data</code> 与 <code>/workspace/artifacts</code> ·
+    验收命令 <code>bash scripts/run_acceptance.sh</code>（taskset 三核，全项约 10 秒）
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+{
+ "startedAt": "2026-12-08T18:38:55.020Z",
+ "platform": "linux-arm64",
+ "logicalCpus": 10,
+ "modes": {
+  "single": {
+   "elapsedMs": 4828.98,
+   "wallMs": 4849,
+   "file": "/workspace/artifacts/train-single.json",
+   "finalFingerprint": "fp_89e2cc53"
+  },
+  "seats": {
+   "elapsedMs": 1023.21,
+   "wallMs": 1043,
+   "file": "/workspace/artifacts/train-seats.json",
+   "finalFingerprint": "fp_89e2cc53"
+  }
+ },
+ "clipsTrain": 1800,
+ "clipsHeld": 36,
+ "updateCount": 4,
+ "batchSize": 450,
+ "finishedAt": "2026-12-08T18:39:00.914Z",
+ "affinity": "0-2",
+ "pinnedCores": 3,
+ "acceptanceTrainAllWallMs": 5928,
+ "reproWallMs": 2849,
+ "acceptanceElapsedMs": 8790
+}
